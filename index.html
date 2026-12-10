@@ -171,48 +171,97 @@ function ltm(a,w,h,s){
     const p=i*4,l=Math.max(1,(a[p]*77+a[p+1]*150+a[p+2]*29)>>8)/255,gi=gy*gw+((x/f)|0);
     G[gi]+=Math.log(l);C[gi]++}}
   for(let i=0;i<G.length;i++)G[i]/=C[i]||1;
-  const S=new Float32Array(G.length);
-  for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){let t=0,n=0;
-    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const X=x+dx,Y=y+dy;if(X>=0&&Y>=0&&X<gw&&Y<gh){t+=G[Y*gw+X];n++}}
-    S[y*gw+x]=t/n}
+  const sm=src=>{const o=new Float32Array(src.length);
+    for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){let t=0,n=0;
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const X=x+dx,Y=y+dy;if(X>=0&&Y>=0&&X<gw&&Y<gh){t+=src[Y*gw+X];n++}}
+      o[y*gw+x]=t/n}
+    return o};
+  const S=sm(sm(G)); // dua kali haluskan agar tidak ada lingkaran terang di tepi objek
   const mid=Math.log(0.42),k0=1-0.55*s;
   for(let y=0,i=0;y<h;y++){
     const fy=Math.min(gh-1,Math.max(0,y/f-0.5)),y0=fy|0,y1=Math.min(gh-1,y0+1),ty=fy-y0;
     for(let x=0;x<w;x++,i++){
       const fx=Math.min(gw-1,Math.max(0,x/f-0.5)),x0=fx|0,x1=Math.min(gw-1,x0+1),tx=fx-x0;
       const bs=(S[y0*gw+x0]*(1-tx)+S[y0*gw+x1]*tx)*(1-ty)+(S[y1*gw+x0]*(1-tx)+S[y1*gw+x1]*tx)*ty;
-      const k=Math.min(4,Math.max(0.4,Math.exp(mid+(bs-mid)*k0-bs))),p=i*4;
+      const k=Math.min(2.6,Math.max(0.5,Math.exp(mid+(bs-mid)*k0-bs))),p=i*4;
       a[p]*=k;a[p+1]*=k;a[p+2]*=k;
     }}
 }
 
-async function eye(mirror){
-  const vw=v.videoWidth,vh=v.videoHeight,kk=Math.min(1,Math.sqrt(4e6/(vw*vh)));
-  const w=Math.round(vw*kk),h=Math.round(vh*kk);
-  const c=document.createElement('canvas');c.width=w;c.height=h;
-  const g=c.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';
-  if(mirror){g.translate(w,0);g.scale(-1,1)}
-  const cnt=$('count');cnt.style.display='flex';cnt.style.fontSize='26px';cnt.textContent='Tahan HP agar diam…';
-  const cp=track.getCapabilities?track.getCapabilities():{},ec=cp.exposureCompensation,back=+$('exp').value||0;
-  const evs=ec&&ec.max>ec.min?[Math.max(ec.min,-2),0,Math.min(ec.max,1.5)]:[0];
-  const M=evs.length>1?2:6,num=new Float32Array(w*h*3),den=new Float32Array(w*h),acc=new Uint16Array(w*h*4);
-  for(const ev of evs){
-    if(evs.length>1){try{await track.applyConstraints({advanced:[{exposureCompensation:ev}]})}catch(e){}await wait(450)}
-    await nextFrame();await nextFrame();
-    acc.fill(0);
-    for(let i=0;i<M;i++){await nextFrame();g.drawImage(v,0,0,w,h);const d=g.getImageData(0,0,w,h).data;for(let j=0;j<d.length;j++)acc[j]+=d[j]}
-    for(let i=0,p=0;i<w*h;i++,p+=4){
-      const r=acc[p]/M,gg=acc[p+1]/M,b=acc[p+2]/M,l=(0.299*r+0.587*gg+0.114*b)/255;
-      const wt=evs.length>1?Math.exp(-((l-0.5)*(l-0.5))/0.08)+1e-3:1;
-      num[i*3]+=wt*r;num[i*3+1]+=wt*gg;num[i*3+2]+=wt*b;den[i]+=wt}
+// Peta tepi kecil (tidak peka terang/gelap) untuk meluruskan frame saat HP bergoyang
+function grad(d,w,h,sc){
+  const sw=(w/sc)|0,sh=(h/sc)|0,L=new Float32Array(sw*sh),n=sc*sc;
+  for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){let t=0;
+    for(let j=0;j<sc;j++){let p=((y*sc+j)*w+x*sc)*4;for(let i=0;i<sc;i++,p+=4)t+=d[p]*.299+d[p+1]*.587+d[p+2]*.114}
+    L[y*sw+x]=t/n}
+  const G=new Float32Array(sw*sh);let m=0;
+  for(let y=1;y<sh-1;y++)for(let x=1;x<sw-1;x++){const i=y*sw+x,q=Math.abs(L[i+1]-L[i-1])+Math.abs(L[i+sw]-L[i-sw]);G[i]=q;m+=q}
+  m=m/(sw*sh)||1;for(let i=0;i<G.length;i++)G[i]/=m;
+  return {G,sw,sh};
+}
+function best(A,B,cx,cy,R){
+  const sw=A.sw,sh=A.sh,a=A.G,b=B.G;let bs=1e18,bx=cx,by=cy;
+  for(let dy=cy-R;dy<=cy+R;dy++)for(let dx=cx-R;dx<=cx+R;dx++){
+    const x0=Math.max(1,1-dx),x1=Math.min(sw-1,sw-1-dx),y0=Math.max(1,1-dy),y1=Math.min(sh-1,sh-1-dy);
+    if(x1-x0<8||y1-y0<8)continue;
+    let t=0,n=0;
+    for(let y=y0;y<y1;y+=2){const ra=y*sw,rb=(y+dy)*sw+dx;for(let x=x0;x<x1;x+=2){t+=Math.abs(a[ra+x]-b[rb+x]);n++}}
+    t=t/n+1e-3*(Math.abs(dx)+Math.abs(dy));
+    if(t<bs){bs=t;bx=dx;by=dy}
   }
-  if(evs.length>1){try{await track.applyConstraints({advanced:[{exposureCompensation:back}]})}catch(e){}}
-  const out=g.createImageData(w,h),o=out.data;
-  for(let i=0;i<w*h;i++){const p=i*4,q=den[i];o[p]=num[i*3]/q;o[p+1]=num[i*3+1]/q;o[p+2]=num[i*3+2]/q;o[p+3]=255}
-  ltm(o,w,h,evs.length>1?0.55:1);
-  g.setTransform(1,0,0,1,0,0);g.putImageData(out,0,0);
-  cnt.style.display='none';cnt.style.fontSize='';
-  return new Promise(r=>c.toBlob(r,'image/jpeg',0.98));
+  return [bx,by];
+}
+// Tunggu eksposur benar-benar berubah sebelum memotret
+async function settle(ev){
+  try{await track.applyConstraints({advanced:[{exposureCompensation:ev}]})}catch(e){return}
+  for(let i=0;i<12;i++){await wait(120);const s=track.getSettings().exposureCompensation;if(s===undefined||Math.abs(s-ev)<0.15)break}
+  await wait(250);
+}
+
+async function eye(mirror,cap){
+  const vw=v.videoWidth,vh=v.videoHeight;if(!vw||!vh)throw new Error('no video');
+  const kk=Math.min(1,Math.sqrt(cap/(vw*vh))),w=Math.round(vw*kk)&~1,h=Math.round(vh*kk)&~1;
+  const mk=()=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+  const c=mk(),c2=mk(),g=c.getContext('2d',{willReadFrequently:true}),g2=c2.getContext('2d',{willReadFrequently:true});
+  g.imageSmoothingQuality='high';
+  if(mirror){g.translate(w,0);g.scale(-1,1)}
+  const cnt=$('count'),cp=track.getCapabilities?track.getCapabilities():{},ec=cp.exposureCompensation,back=+$('exp').value||0;
+  const evs=ec&&ec.max>ec.min?[0,Math.max(ec.min,-2),Math.min(ec.max,1.5)]:[0];
+  const bracket=evs.length>1,M=bracket?2:6;
+  cnt.style.display='flex';cnt.style.fontSize='26px';
+  try{
+    const num=new Float32Array(w*h*3),den=new Float32Array(w*h),acc=new Uint16Array(w*h*4);
+    let ref=null,done=0;
+    for(const ev of evs){
+      cnt.textContent='Tahan HP agar diam… '+(++done)+'/'+evs.length;
+      if(bracket&&done>1)await settle(ev);
+      await nextFrame();await nextFrame();
+      acc.fill(0);
+      for(let i=0;i<M;i++){
+        await nextFrame();g.drawImage(v,0,0,w,h);
+        let d=g.getImageData(0,0,w,h).data;
+        if(!ref)ref={a8:grad(d,w,h,8),a2:grad(d,w,h,2)};
+        else{
+          let [cx,cy]=best(ref.a8,grad(d,w,h,8),0,0,6);
+          [cx,cy]=best(ref.a2,grad(d,w,h,2),cx*4,cy*4,4);
+          if(cx||cy){g2.drawImage(c,0,0);g2.drawImage(c,-cx*2,-cy*2);d=g2.getImageData(0,0,w,h).data}
+        }
+        for(let j=0;j<d.length;j++)acc[j]+=d[j];
+      }
+      for(let i=0,p=0;i<w*h;i++,p+=4){
+        const r=acc[p]/M,gg=acc[p+1]/M,b=acc[p+2]/M,l=(0.299*r+0.587*gg+0.114*b)/255;
+        const wt=bracket?Math.exp(-((l-0.5)*(l-0.5))/0.08)+1e-3:1;
+        num[i*3]+=wt*r;num[i*3+1]+=wt*gg;num[i*3+2]+=wt*b;den[i]+=wt}
+    }
+    const out=g.createImageData(w,h),o=out.data;
+    for(let i=0;i<w*h;i++){const p=i*4,q=den[i];o[p]=num[i*3]/q;o[p+1]=num[i*3+1]/q;o[p+2]=num[i*3+2]/q;o[p+3]=255}
+    ltm(o,w,h,bracket?0.55:1);
+    g.setTransform(1,0,0,1,0,0);g.putImageData(out,0,0);
+    return await new Promise(r=>c.toBlob(r,'image/jpeg',0.98));
+  }finally{
+    if(bracket){try{await track.applyConstraints({advanced:[{exposureCompensation:back}]})}catch(e){}}
+    cnt.style.display='none';cnt.style.fontSize='';
+  }
 }
 $('bSun').onclick=e=>{sun=!sun;e.target.textContent='Mata: '+(sun?'nyala':'mati');e.target.classList.toggle('on',sun)};
 
@@ -272,7 +321,7 @@ async function snap(){
   let blob;const mirror=v.classList.contains('mirror');
   // beri waktu fokus dan eksposur menetap sebelum memotret
   await nextFrame();await wait(250);await nextFrame();
-  if(sun){try{blob=await eye(mirror)}catch(e){$('count').style.display='none';track.applyConstraints({advanced:[{exposureCompensation:+$('exp').value||0}]}).catch(()=>{})}}
+  if(sun){try{blob=await eye(mirror,4e6)}catch(e){try{blob=await eye(mirror,1.8e6)}catch(e2){}}}
   if(!blob&&clear){try{blob=await stack(mirror)}catch(e){$('count').style.display='none'}}
   if(!blob&&typeof ImageCapture!=='undefined'&&!mirror){
     try{
