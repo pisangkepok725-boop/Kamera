@@ -61,7 +61,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
     <button class="chip" id="bTorch" hidden>Senter</button>
     <button class="chip" id="bHD">Maks</button>
     <button class="chip" id="bClear">Jernih: mati</button>
-    <button class="chip" id="bSun">Terik: mati</button>
+    <button class="chip" id="bSun">Mata: mati</button>
   </div>
   <div id="zoomWrap"><input type="range" id="zoom"><div id="zv"></div></div>
   <div id="expWrap"><input type="range" id="exp"><div id="ev"></div></div>
@@ -127,11 +127,6 @@ async function caps(){
   const x=$('exp'),ec=c.exposureCompensation;
   if(ec&&ec.max>ec.min){x.min=ec.min;x.max=ec.max;x.step=ec.step||0.1;x.value=0;$('expWrap').style.display='block';$('ev').textContent='Terang 0 EV'}
   else $('expWrap').style.display='none';
-  if(sun&&ec&&ec.max>ec.min){
-    const n=Math.max(ec.min,-1);x.value=n;
-    try{await track.applyConstraints({advanced:[{exposureCompensation:n}]})}catch(e){}
-    $('ev').textContent='Terang '+n.toFixed(1)+' EV';
-  }
 }
 function zv(){$('zv').textContent=(+$('zoom').value).toFixed(1)+'×'}
 $('zoom').oninput=async e=>{try{await track.applyConstraints({advanced:[{zoom:+e.target.value}]})}catch(x){}zv()};
@@ -167,27 +162,59 @@ $('bTimer').onclick=e=>{timer=timer===0?3:timer===3?10:0;e.target.textContent='T
 $('bHD').onclick=e=>{hd=!hd;e.target.textContent=hd?'Maks':'Hemat';e.target.classList.toggle('on',!hd);start()};
 $('bClear').onclick=e=>{clear=!clear;e.target.textContent='Jernih: '+(clear?'nyala':'mati');e.target.classList.toggle('on',clear)};
 
-// Mode Terik: cahaya keras jadi lembut seperti hari mendung (sorotan diredam, bayangan diangkat)
-const LUT=new Uint8Array(256);
-for(let i=0;i<256;i++){let y=Math.pow(i/255,0.8);if(y>0.7)y=0.7+(y-0.7)*0.6;LUT[i]=Math.round(y*255)}
-function tone(a){
-  for(let p=0;p<a.length;p+=4){
-    const r=a[p],g=a[p+1],b=a[p+2],l=(r*77+g*150+b*29)>>8;
-    if(!l)continue;
-    const k=Math.min(2.2,LUT[l]/l);
-    a[p]=r*k;a[p+1]=g*k;a[p+2]=b*k;
-  }
+// Mode Mata: meniru pandangan mata manusia (terang dan gelap sama-sama terlihat, tetap alami)
+// 1) ambil beberapa eksposur (gelap, normal, terang) lalu gabung per piksel
+// 2) peta nada lokal: terangkan area gelap dan redam area silau tanpa menghapus detail
+function ltm(a,w,h,s){
+  const f=16,gw=Math.ceil(w/f),gh=Math.ceil(h/f),G=new Float32Array(gw*gh),C=new Uint32Array(gw*gh);
+  for(let y=0,i=0;y<h;y++){const gy=(y/f)|0;for(let x=0;x<w;x++,i++){
+    const p=i*4,l=Math.max(1,(a[p]*77+a[p+1]*150+a[p+2]*29)>>8)/255,gi=gy*gw+((x/f)|0);
+    G[gi]+=Math.log(l);C[gi]++}}
+  for(let i=0;i<G.length;i++)G[i]/=C[i]||1;
+  const S=new Float32Array(G.length);
+  for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){let t=0,n=0;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const X=x+dx,Y=y+dy;if(X>=0&&Y>=0&&X<gw&&Y<gh){t+=G[Y*gw+X];n++}}
+    S[y*gw+x]=t/n}
+  const mid=Math.log(0.42),k0=1-0.55*s;
+  for(let y=0,i=0;y<h;y++){
+    const fy=Math.min(gh-1,Math.max(0,y/f-0.5)),y0=fy|0,y1=Math.min(gh-1,y0+1),ty=fy-y0;
+    for(let x=0;x<w;x++,i++){
+      const fx=Math.min(gw-1,Math.max(0,x/f-0.5)),x0=fx|0,x1=Math.min(gw-1,x0+1),tx=fx-x0;
+      const bs=(S[y0*gw+x0]*(1-tx)+S[y0*gw+x1]*tx)*(1-ty)+(S[y1*gw+x0]*(1-tx)+S[y1*gw+x1]*tx)*ty;
+      const k=Math.min(4,Math.max(0.4,Math.exp(mid+(bs-mid)*k0-bs))),p=i*4;
+      a[p]*=k;a[p+1]*=k;a[p+2]*=k;
+    }}
 }
-$('bSun').onclick=async e=>{
-  sun=!sun;e.target.textContent='Terik: '+(sun?'nyala':'mati');e.target.classList.toggle('on',sun);
-  v.style.filter=sun?'brightness(.95) contrast(.92) saturate(1.08)':'';
-  const x=$('exp');
-  if($('expWrap').style.display==='block'&&track){
-    const n=sun?Math.max(+x.min,-1):0;
-    x.value=n;try{await track.applyConstraints({advanced:[{exposureCompensation:n}]})}catch(ex){}
-    $('ev').textContent='Terang '+(n>0?'+':'')+n.toFixed(1)+' EV';
+
+async function eye(mirror){
+  const vw=v.videoWidth,vh=v.videoHeight,kk=Math.min(1,Math.sqrt(4e6/(vw*vh)));
+  const w=Math.round(vw*kk),h=Math.round(vh*kk);
+  const c=document.createElement('canvas');c.width=w;c.height=h;
+  const g=c.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';
+  if(mirror){g.translate(w,0);g.scale(-1,1)}
+  const cnt=$('count');cnt.style.display='flex';cnt.style.fontSize='26px';cnt.textContent='Tahan HP agar diam…';
+  const cp=track.getCapabilities?track.getCapabilities():{},ec=cp.exposureCompensation,back=+$('exp').value||0;
+  const evs=ec&&ec.max>ec.min?[Math.max(ec.min,-2),0,Math.min(ec.max,1.5)]:[0];
+  const M=evs.length>1?2:6,num=new Float32Array(w*h*3),den=new Float32Array(w*h),acc=new Uint16Array(w*h*4);
+  for(const ev of evs){
+    if(evs.length>1){try{await track.applyConstraints({advanced:[{exposureCompensation:ev}]})}catch(e){}await wait(450)}
+    await nextFrame();await nextFrame();
+    acc.fill(0);
+    for(let i=0;i<M;i++){await nextFrame();g.drawImage(v,0,0,w,h);const d=g.getImageData(0,0,w,h).data;for(let j=0;j<d.length;j++)acc[j]+=d[j]}
+    for(let i=0,p=0;i<w*h;i++,p+=4){
+      const r=acc[p]/M,gg=acc[p+1]/M,b=acc[p+2]/M,l=(0.299*r+0.587*gg+0.114*b)/255;
+      const wt=evs.length>1?Math.exp(-((l-0.5)*(l-0.5))/0.08)+1e-3:1;
+      num[i*3]+=wt*r;num[i*3+1]+=wt*gg;num[i*3+2]+=wt*b;den[i]+=wt}
   }
-};
+  if(evs.length>1){try{await track.applyConstraints({advanced:[{exposureCompensation:back}]})}catch(e){}}
+  const out=g.createImageData(w,h),o=out.data;
+  for(let i=0;i<w*h;i++){const p=i*4,q=den[i];o[p]=num[i*3]/q;o[p+1]=num[i*3+1]/q;o[p+2]=num[i*3+2]/q;o[p+3]=255}
+  ltm(o,w,h,evs.length>1?0.55:1);
+  g.setTransform(1,0,0,1,0,0);g.putImageData(out,0,0);
+  cnt.style.display='none';cnt.style.fontSize='';
+  return new Promise(r=>c.toBlob(r,'image/jpeg',0.98));
+}
+$('bSun').onclick=e=>{sun=!sun;e.target.textContent='Mata: '+(sun?'nyala':'mati');e.target.classList.toggle('on',sun)};
 
 $('shutter').onclick=async()=>{
   if(busy||!track)return;busy=true;
@@ -225,7 +252,6 @@ async function stack(mirror){
   }
   const avg=new Uint8ClampedArray(w*h*4);
   for(let j=0;j<avg.length;j++)avg[j]=acc[j]/N;
-  if(sun)tone(avg);
   // Unsharp mask: tajamkan tepi, redam penguatan bintik halus
   const out=g.createImageData(w,h),o=out.data,W=w*4;
   for(let y=0;y<h;y++){for(let x=0;x<w;x++){
@@ -246,7 +272,8 @@ async function snap(){
   let blob;const mirror=v.classList.contains('mirror');
   // beri waktu fokus dan eksposur menetap sebelum memotret
   await nextFrame();await wait(250);await nextFrame();
-  if(clear||sun){try{blob=await stack(mirror)}catch(e){$('count').style.display='none'}}
+  if(sun){try{blob=await eye(mirror)}catch(e){$('count').style.display='none';track.applyConstraints({advanced:[{exposureCompensation:+$('exp').value||0}]}).catch(()=>{})}}
+  if(!blob&&clear){try{blob=await stack(mirror)}catch(e){$('count').style.display='none'}}
   if(!blob&&typeof ImageCapture!=='undefined'&&!mirror){
     try{
       const ic=new ImageCapture(track),o={};
