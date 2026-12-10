@@ -61,6 +61,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
     <button class="chip" id="bTorch" hidden>Senter</button>
     <button class="chip" id="bHD">Maks</button>
     <button class="chip" id="bClear">Jernih: mati</button>
+    <button class="chip" id="bSun">Terik: mati</button>
   </div>
   <div id="zoomWrap"><input type="range" id="zoom"><div id="zv"></div></div>
   <div id="expWrap"><input type="range" id="exp"><div id="ev"></div></div>
@@ -89,7 +90,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
 (()=>{
 const $=id=>document.getElementById(id);
 const v=$('v'),ring=$('ring');
-let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false;
+let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false,sun=false;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const nextFrame=()=>new Promise(r=>v.requestVideoFrameCallback?v.requestVideoFrameCallback(()=>r()):setTimeout(r,90));
 
@@ -126,6 +127,11 @@ async function caps(){
   const x=$('exp'),ec=c.exposureCompensation;
   if(ec&&ec.max>ec.min){x.min=ec.min;x.max=ec.max;x.step=ec.step||0.1;x.value=0;$('expWrap').style.display='block';$('ev').textContent='Terang 0 EV'}
   else $('expWrap').style.display='none';
+  if(sun&&ec&&ec.max>ec.min){
+    const n=Math.max(ec.min,-1);x.value=n;
+    try{await track.applyConstraints({advanced:[{exposureCompensation:n}]})}catch(e){}
+    $('ev').textContent='Terang '+n.toFixed(1)+' EV';
+  }
 }
 function zv(){$('zv').textContent=(+$('zoom').value).toFixed(1)+'×'}
 $('zoom').oninput=async e=>{try{await track.applyConstraints({advanced:[{zoom:+e.target.value}]})}catch(x){}zv()};
@@ -160,6 +166,28 @@ $('bGrid').onclick=e=>{e.target.classList.toggle('on');$('grid').classList.toggl
 $('bTimer').onclick=e=>{timer=timer===0?3:timer===3?10:0;e.target.textContent='Timer: '+(timer?timer+' dtk':'mati');e.target.classList.toggle('on',!!timer)};
 $('bHD').onclick=e=>{hd=!hd;e.target.textContent=hd?'Maks':'Hemat';e.target.classList.toggle('on',!hd);start()};
 $('bClear').onclick=e=>{clear=!clear;e.target.textContent='Jernih: '+(clear?'nyala':'mati');e.target.classList.toggle('on',clear)};
+
+// Mode Terik: cahaya keras jadi lembut seperti hari mendung (sorotan diredam, bayangan diangkat)
+const LUT=new Uint8Array(256);
+for(let i=0;i<256;i++){let y=Math.pow(i/255,0.8);if(y>0.7)y=0.7+(y-0.7)*0.6;LUT[i]=Math.round(y*255)}
+function tone(a){
+  for(let p=0;p<a.length;p+=4){
+    const r=a[p],g=a[p+1],b=a[p+2],l=(r*77+g*150+b*29)>>8;
+    if(!l)continue;
+    const k=Math.min(2.2,LUT[l]/l);
+    a[p]=r*k;a[p+1]=g*k;a[p+2]=b*k;
+  }
+}
+$('bSun').onclick=async e=>{
+  sun=!sun;e.target.textContent='Terik: '+(sun?'nyala':'mati');e.target.classList.toggle('on',sun);
+  v.style.filter=sun?'brightness(.95) contrast(.92) saturate(1.08)':'';
+  const x=$('exp');
+  if($('expWrap').style.display==='block'&&track){
+    const n=sun?Math.max(+x.min,-1):0;
+    x.value=n;try{await track.applyConstraints({advanced:[{exposureCompensation:n}]})}catch(ex){}
+    $('ev').textContent='Terang '+(n>0?'+':'')+n.toFixed(1)+' EV';
+  }
+};
 
 $('shutter').onclick=async()=>{
   if(busy||!track)return;busy=true;
@@ -197,6 +225,7 @@ async function stack(mirror){
   }
   const avg=new Uint8ClampedArray(w*h*4);
   for(let j=0;j<avg.length;j++)avg[j]=acc[j]/N;
+  if(sun)tone(avg);
   // Unsharp mask: tajamkan tepi, redam penguatan bintik halus
   const out=g.createImageData(w,h),o=out.data,W=w*4;
   for(let y=0;y<h;y++){for(let x=0;x<w;x++){
@@ -217,7 +246,7 @@ async function snap(){
   let blob;const mirror=v.classList.contains('mirror');
   // beri waktu fokus dan eksposur menetap sebelum memotret
   await nextFrame();await wait(250);await nextFrame();
-  if(clear){try{blob=await stack(mirror)}catch(e){$('count').style.display='none'}}
+  if(clear||sun){try{blob=await stack(mirror)}catch(e){$('count').style.display='none'}}
   if(!blob&&typeof ImageCapture!=='undefined'&&!mirror){
     try{
       const ic=new ImageCapture(track),o={};
