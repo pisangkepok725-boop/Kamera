@@ -43,10 +43,15 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
 #gal.on{display:flex}
 #galTop{display:flex;justify-content:space-between;padding:max(12px,env(safe-area-inset-top)) 16px 12px}
 #pics{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;align-content:start}
-#pics img{width:100%;aspect-ratio:1;object-fit:cover}
+#pics img,#pics video{width:100%;aspect-ratio:1;object-fit:cover;background:#000}
+#pics .vid{position:relative}
+#pics .vid:after{content:'▶ VIDEO';position:absolute;left:6px;bottom:6px;background:#000a;color:#fff;padding:3px 6px;border-radius:5px;font-size:10px}
 #view{position:fixed;inset:0;background:#000;display:none;flex-direction:column}
 #view.on{display:flex}
-#view img{flex:1;min-height:0;object-fit:contain;width:100%}
+#view img,#view video{flex:1;min-height:0;object-fit:contain;width:100%;background:#000}
+#recordInfo{position:absolute;top:72px;left:50%;transform:translateX(-50%);display:none;background:#b3261e;color:#fff;border-radius:999px;padding:6px 12px;font-weight:700;z-index:3}
+#shutter.recording{border-color:#ff4545}
+#shutter.recording i{background:#ff4545;border-radius:7px;transform:scale(.55)}
 #view .bar{position:static}
 </style>
 </head>
@@ -57,8 +62,10 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
   <div id="grid"></div>
   <div id="ring"></div>
   <div id="count"></div>
+  <div id="recordInfo">● 00:00</div>
   <div id="flash"></div>
   <div id="top" class="bar">
+    <button class="chip" id="bMode">Mode: Foto</button>
     <button class="chip" id="bTimer">Timer: mati</button>
     <button class="chip" id="bGrid">Garis bantu</button>
     <button class="chip" id="bTorch" hidden>Senter</button>
@@ -83,6 +90,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
 </div>
 <div id="view">
   <img id="big" alt="Foto">
+  <video id="bigVideo" controls playsinline style="display:none"></video>
   <div class="bar">
     <button class="chip" id="vBack">Kembali</button>
     <button class="chip on" id="vSave">Simpan</button>
@@ -94,7 +102,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
 (()=>{
 const $=id=>document.getElementById(id);
 const v=$('v'),ring=$('ring');
-let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false,nightOn=false,green=false,nvBack=0;
+let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false,nightOn=false,green=false,nvBack=0,mode='photo',recorder=null,recChunks=[],recStarted=0,recClock=null;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const nextFrame=()=>new Promise(r=>v.requestVideoFrameCallback?v.requestVideoFrameCallback(()=>r()):setTimeout(r,90));
 
@@ -104,7 +112,7 @@ async function start(){
   // 4:3 = area penuh sensor di kebanyakan HP (tidak terpotong 16:9)
   const size=hd?{width:{ideal:4096},height:{ideal:3072},frameRate:{ideal:30}}:{width:{ideal:1280},height:{ideal:960},frameRate:{ideal:30}};
   try{
-    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},...size}});
+    stream=await navigator.mediaDevices.getUserMedia({audio:true,video:{facingMode:{ideal:facing},...size}});
   }catch(e){
     try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:true})}
     catch(e2){return err(e2.name==='NotAllowedError'?'Izin kamera ditolak. Izinkan kamera di pengaturan browser, lalu coba lagi.':'Kamera tidak bisa dibuka: '+e2.name)}
@@ -115,7 +123,7 @@ async function start(){
   $('nv').classList.toggle('mirror',v.classList.contains('mirror'));if(nightOn)nvKick();
   caps();
 }
-function stop(){if(stream)stream.getTracks().forEach(t=>t.stop())}
+function stop(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;track=null}
 function err(t){$('msgT').textContent=t;$('msg').style.display='flex'}
 
 async function caps(){
@@ -165,7 +173,7 @@ v.addEventListener('click',async ev=>{
   }catch(e){}
 });
 
-$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';start()};
+$('flip').onclick=()=>{if(recorder&&recorder.state==='recording'){toast('Hentikan video sebelum mengganti kamera');return}facing=facing==='user'?'environment':'user';start()};
 $('retry').onclick=start;
 $('bGrid').onclick=e=>{e.target.classList.toggle('on');$('grid').classList.toggle('on')};
 $('bTimer').onclick=e=>{timer=timer===0?3:timer===3?10:0;e.target.textContent='Timer: '+(timer?timer+' dtk':'mati');e.target.classList.toggle('on',!!timer)};
@@ -314,8 +322,46 @@ $('bNight').onclick=async e=>{
 };
 $('bGreen').onclick=e=>{green=!green;e.target.classList.toggle('on',green)};
 
+// ===== Mode video =====
+$('bMode').onclick=()=>{
+  if(recorder&&recorder.state==='recording'){toast('Hentikan rekaman dahulu');return}
+  mode=mode==='photo'?'video':'photo';
+  $('bMode').textContent='Mode: '+(mode==='photo'?'Foto':'Video');
+  $('bTimer').hidden=mode==='video';
+  $('shutter').setAttribute('aria-label',mode==='photo'?'Ambil foto':'Mulai/berhenti merekam');
+};
+function recTime(){
+  const sec=Math.max(0,Math.floor((Date.now()-recStarted)/1000));
+  $('recordInfo').textContent='● '+String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
+}
+function toggleRecord(){
+  if(recorder&&recorder.state==='recording'){recorder.stop();return}
+  if(!stream||!track){toast('Kamera belum siap');return}
+  if(!window.MediaRecorder){toast('Browser tidak mendukung perekaman video');return}
+  const types=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/mp4'];
+  const mime=types.find(t=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(t));
+  try{
+    recChunks=[];
+    recorder=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);
+    recorder.ondataavailable=e=>{if(e.data&&e.data.size)recChunks.push(e.data)};
+    recorder.onstop=()=>{
+      clearInterval(recClock);recClock=null;
+      $('recordInfo').style.display='none';$('shutter').classList.remove('recording');
+      const type=recorder.mimeType||'video/webm';
+      const blob=new Blob(recChunks,{type});
+      if(blob.size){
+        const ext=type.includes('mp4')?'mp4':'webm';
+        shots.unshift({url:URL.createObjectURL(blob),blob,name:'video-'+Date.now()+'.'+ext,type:'video'});
+        refresh();toast('Video berhasil direkam');
+      }else toast('Video kosong, coba rekam lagi');
+      recChunks=[];
+    };
+    recorder.start(500);recStarted=Date.now();$('recordInfo').style.display='block';recTime();
+    recClock=setInterval(recTime,500);$('shutter').classList.add('recording');
+  }catch(e){toast('Tidak dapat mulai merekam: '+e.message)}
+}
 $('shutter').onclick=async()=>{
-  if(busy||!track)return;busy=true;
+  if(busy||!track)return;if(mode==='video'){toggleRecord();return}busy=true;
   if(timer){
     const c=$('count');c.style.display='flex';
     for(let i=timer;i>0;i--){c.textContent=i;await wait(1000)}
@@ -393,21 +439,31 @@ async function snap(){
 function refresh(){
   $('thumb').style.backgroundImage=shots[0]?`url(${shots[0].url})`:'';
   const p=$('pics');p.innerHTML='';
-  shots.forEach((s,i)=>{const im=new Image();im.src=s.url;im.onclick=()=>open(i);p.appendChild(im)});
-  $('galN').textContent=shots.length+' foto';
+  shots.forEach((s,i)=>{
+    const wrap=document.createElement('div');wrap.className=s.type==='video'?'vid':'';
+    const media=s.type==='video'?document.createElement('video'):new Image();
+    media.src=s.url;if(s.type==='video'){media.muted=true;media.playsInline=true;media.preload='metadata'}
+    media.onclick=()=>open(i);wrap.appendChild(media);p.appendChild(wrap);
+  });
+  $('galN').textContent=shots.length+' media ('+shots.filter(s=>s.type==='video').length+' video';
 }
-function open(i){cur=i;$('big').src=shots[i].url;$('view').classList.add('on')}
+function open(i){
+  cur=i;const s=shots[i],im=$('big'),vid=$('bigVideo');
+  if(s.type==='video'){im.style.display='none';vid.style.display='block';vid.src=s.url;vid.currentTime=0}
+  else{vid.pause();vid.removeAttribute('src');vid.load();vid.style.display='none';im.style.display='block';im.src=s.url}
+  $('view').classList.add('on')
+}
 $('thumb').onclick=()=>{if(shots.length)$('gal').classList.add('on')};
 $('galClose').onclick=()=>$('gal').classList.remove('on');
-$('vBack').onclick=()=>$('view').classList.remove('on');
-$('vDel').onclick=()=>{URL.revokeObjectURL(shots[cur].url);shots.splice(cur,1);$('view').classList.remove('on');refresh();if(!shots.length)$('gal').classList.remove('on')};
+$('vBack').onclick=()=>{$('bigVideo').pause();$('view').classList.remove('on')};
+$('vDel').onclick=()=>{$('bigVideo').pause();URL.revokeObjectURL(shots[cur].url);shots.splice(cur,1);$('view').classList.remove('on');refresh();if(!shots.length)$('gal').classList.remove('on')};
 $('vSave').onclick=async()=>{
-  const s=shots[cur],file=new File([s.blob],s.name,{type:'image/jpeg'});
+  const s=shots[cur],file=new File([s.blob],s.name,{type:s.blob.type||'application/octet-stream'});
   if(navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
   const a=document.createElement('a');a.href=s.url;a.download=s.name;a.click();
 };
 
-document.addEventListener('visibilitychange',()=>{document.hidden?stop():start()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(recorder&&recorder.state==='recording')recorder.stop();stop()}else start()});
 start();
 })();
 </script>
