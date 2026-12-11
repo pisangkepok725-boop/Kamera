@@ -102,7 +102,7 @@ button{font:inherit;color:var(--fg);background:none;border:0;cursor:pointer}
 (()=>{
 const $=id=>document.getElementById(id);
 const v=$('v'),ring=$('ring');
-let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false,nightOn=false,green=false,nvBack=0,mode='photo',recorder=null,recChunks=[],recStarted=0,recClock=null;
+let stream,track,facing='environment',timer=0,hd=true,shots=[],cur=-1,busy=false,clear=false,nightOn=false,green=false,nvBack=0,mode='photo',recorder=null,recChunks=[],recStarted=0,recClock=null,recRAF=0,recCanvasStream=null;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const nextFrame=()=>new Promise(r=>v.requestVideoFrameCallback?v.requestVideoFrameCallback(()=>r()):setTimeout(r,90));
 
@@ -334,31 +334,59 @@ function recTime(){
   const sec=Math.max(0,Math.floor((Date.now()-recStarted)/1000));
   $('recordInfo').textContent='● '+String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
 }
+// Saat Night Vision aktif, rekam hasil olahan kanvas agar efek ikut masuk ke file.
+function makeNightRecordStream(){
+  const w=Math.min(960,v.videoWidth||640),h=Math.round(w*(v.videoHeight||480)/(v.videoWidth||640));
+  const c=document.createElement('canvas');c.width=w;c.height=h;
+  const g=c.getContext('2d',{willReadFrequently:true});
+  const mirror=v.classList.contains('mirror');let alive=true;
+  const draw=()=>{
+    if(!alive)return;
+    if(v.readyState>=2){
+      g.save();if(mirror){g.translate(w,0);g.scale(-1,1)}
+      g.drawImage(v,0,0,w,h);g.restore();
+      const frame=g.getImageData(0,0,w,h),d=frame.data,n=w*h;
+      nvG+=(autoGain(d,n)-nvG)*0.12;
+      nvTone(d,n,nvLUT(nvG),green);
+      g.putImageData(frame,0,0);
+    }
+    recRAF=requestAnimationFrame(draw);
+  };
+  draw();
+  const canvasStream=c.captureStream(24);
+  // Audio tetap diambil dari mikrofon jika izinnya tersedia.
+  stream.getAudioTracks().forEach(t=>canvasStream.addTrack(t));
+  recCanvasStream=canvasStream;
+  return {stream:canvasStream,stop:()=>{alive=false;cancelAnimationFrame(recRAF);canvasStream.getVideoTracks().forEach(t=>t.stop());recCanvasStream=null}};
+}
 function toggleRecord(){
   if(recorder&&recorder.state==='recording'){recorder.stop();return}
   if(!stream||!track){toast('Kamera belum siap');return}
   if(!window.MediaRecorder){toast('Browser tidak mendukung perekaman video');return}
   const types=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/mp4'];
   const mime=types.find(t=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(t));
+  let processed=null;
   try{
     recChunks=[];
-    recorder=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);
+    const input=nightOn?(processed=makeNightRecordStream()).stream:stream;
+    recorder=new MediaRecorder(input,mime?{mimeType:mime}:undefined);
     recorder.ondataavailable=e=>{if(e.data&&e.data.size)recChunks.push(e.data)};
     recorder.onstop=()=>{
       clearInterval(recClock);recClock=null;
+      if(processed)processed.stop();
       $('recordInfo').style.display='none';$('shutter').classList.remove('recording');
       const type=recorder.mimeType||'video/webm';
       const blob=new Blob(recChunks,{type});
       if(blob.size){
         const ext=type.includes('mp4')?'mp4':'webm';
         shots.unshift({url:URL.createObjectURL(blob),blob,name:'video-'+Date.now()+'.'+ext,type:'video'});
-        refresh();toast('Video berhasil direkam');
+        refresh();toast(nightOn?'Video Night Vision berhasil direkam':'Video berhasil direkam');
       }else toast('Video kosong, coba rekam lagi');
       recChunks=[];
     };
     recorder.start(500);recStarted=Date.now();$('recordInfo').style.display='block';recTime();
     recClock=setInterval(recTime,500);$('shutter').classList.add('recording');
-  }catch(e){toast('Tidak dapat mulai merekam: '+e.message)}
+  }catch(e){if(processed)processed.stop();toast('Tidak dapat mulai merekam: '+e.message)}
 }
 $('shutter').onclick=async()=>{
   if(busy||!track)return;if(mode==='video'){toggleRecord();return}busy=true;
